@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- Some Steam Store CDN trailer URLs occasionally redirect via http -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">steamstatic.com</domain>
+        <domain includeSubdomains="true">steampowered.com</domain>
+    </domain-config>
+</network-security-config>

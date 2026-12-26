@@ -9,6 +9,7 @@ import com.gametinder.app.data.remote.openrouter.OpenRouterApi
 import com.gametinder.app.data.remote.openrouter.OpenRouterChatRequest
 import com.gametinder.app.data.remote.openrouter.OpenRouterJsonExtractor
 import com.gametinder.app.data.remote.openrouter.OpenRouterMessage
+import com.gametinder.app.data.remote.openrouter.OpenRouterReasoning
 import com.gametinder.app.data.remote.rawg.RawgApi
 import com.gametinder.app.data.remote.rawg.RawgGameSummaryDto
 import com.gametinder.app.data.remote.steam.SteamStoreApi
@@ -87,43 +88,61 @@ class DiscoveryRepositoryImpl(
             excludedTitles = excludedDisplaySample
         )
 
+        val modelId = settings.openRouterModel.trim()
+        val apiKeyHeader = "Bearer ${settings.openRouterApiKey.trim()}"
+        val messages = listOf(
+            OpenRouterMessage(role = "system", content = systemPrompt),
+            OpenRouterMessage(role = "user", content = userPrompt)
+        )
+
         val aiRecommendations = try {
-            val response = openRouterApi.chatCompletions(
-                authorization = "Bearer ${settings.openRouterApiKey.trim()}",
-                request = OpenRouterChatRequest(
-                    model = settings.openRouterModel.trim(),
-                    messages = listOf(
-                        OpenRouterMessage(role = "system", content = systemPrompt),
-                        OpenRouterMessage(role = "user", content = userPrompt)
-                    )
-                )
+            val firstAttempt = callOpenRouter(
+                apiKeyHeader = apiKeyHeader,
+                modelId = modelId,
+                messages = messages,
+                temperature = 0.85,
+                maxTokens = 4096,
+                useLowReasoning = shouldCapReasoning(modelId)
             )
-            when {
-                response.code() == 401 || response.code() == 403 -> {
-                    return@withContext ApiResult.Failure(
-                        AppError.InvalidApiKey("Неверный OpenRouter API Key или доступ запрещён (HTTP ${response.code()}).")
-                    )
-                }
-                response.code() == 429 -> {
-                    return@withContext ApiResult.Failure(
-                        AppError.RateLimited("Превышен лимит запросов к OpenRouter. Подожди немного и попробуй снова.")
-                    )
-                }
-                !response.isSuccessful -> {
-                    val errText = response.errorBody()?.string().orEmpty().take(180)
-                    return@withContext ApiResult.Failure(
-                        AppError.Unknown("Ошибка OpenRouter (HTTP ${response.code()}): ${errText.ifBlank { "попробуй другую модель" }}")
-                    )
-                }
-                else -> {
-                    val body = response.body()
-                    if (body?.error != null) {
-                        return@withContext ApiResult.Failure(
-                            AppError.Unknown("OpenRouter: ${body.error.message ?: "неизвестная ошибка"}")
+            when (firstAttempt) {
+                is OpenRouterCallResult.Error -> return@withContext ApiResult.Failure(firstAttempt.error)
+                is OpenRouterCallResult.Success -> {
+                    val parsed = OpenRouterJsonExtractor.extractRecommendations(firstAttempt.content, json)
+                    if (parsed.isNotEmpty()) {
+                        parsed
+                    } else {
+                        // Automatic retry with stricter prompt & bigger token budget
+                        val retryMessages = messages + listOf(
+                            OpenRouterMessage(
+                                role = "user",
+                                content = "Верни ТОЛЬКО чистый JSON-массив из 6 ПК-игр формата [{\"title\":\"English Title\",\"year\":2023,\"ai_reason\":\"Коротко на русском\"}]. Без markdown, без пояснений."
+                            )
                         )
+                        val secondAttempt = callOpenRouter(
+                            apiKeyHeader = apiKeyHeader,
+                            modelId = modelId,
+                            messages = retryMessages,
+                            temperature = 0.35,
+                            maxTokens = 8192,
+                            useLowReasoning = shouldCapReasoning(modelId)
+                        )
+                        when (secondAttempt) {
+                            is OpenRouterCallResult.Error -> return@withContext ApiResult.Failure(secondAttempt.error)
+                            is OpenRouterCallResult.Success -> {
+                                val retryParsed = OpenRouterJsonExtractor.extractRecommendations(secondAttempt.content, json)
+                                if (retryParsed.isEmpty()) {
+                                    val preview = secondAttempt.content.trim().take(120)
+                                        .ifBlank { "пустой ответ (finish_reason=${secondAttempt.finishReason ?: "?"})" }
+                                    return@withContext ApiResult.Failure(
+                                        AppError.Parsing(
+                                            "Модель $modelId вернула нераспознаваемый ответ: $preview. Попробуй другую модель (например, openai/gpt-4o-mini) в Настройках."
+                                        )
+                                    )
+                                }
+                                retryParsed
+                            }
+                        }
                     }
-                    val content = body?.choices?.firstOrNull()?.message?.content.orEmpty()
-                    OpenRouterJsonExtractor.extractRecommendations(content, json)
                 }
             }
         } catch (_: SocketTimeoutException) {
@@ -132,12 +151,6 @@ class DiscoveryRepositoryImpl(
             return@withContext ApiResult.Failure(AppError.Network("Нет подключения к интернету."))
         } catch (e: Exception) {
             return@withContext ApiResult.Failure(AppError.Unknown("Ошибка запроса к ИИ: ${e.localizedMessage ?: "сбой"}"))
-        }
-
-        if (aiRecommendations.isEmpty()) {
-            return@withContext ApiResult.Failure(
-                AppError.Parsing("Нейросеть вернула некорректный формат. Попробуй снова или выбери другую модель в Настройках.")
-            )
         }
 
         val filteredRecs = aiRecommendations.filter { rec ->
@@ -160,6 +173,76 @@ class DiscoveryRepositoryImpl(
         }
 
         ApiResult.Success(enrichedCards)
+    }
+
+    private sealed interface OpenRouterCallResult {
+        data class Success(val content: String, val finishReason: String?) : OpenRouterCallResult
+        data class Error(val error: AppError) : OpenRouterCallResult
+    }
+
+    private fun shouldCapReasoning(modelId: String): Boolean {
+        val m = modelId.lowercase()
+        return m.contains("gemini-2.5") || m.contains("gemini-3") || m.contains("deepseek-r1")
+    }
+
+    private suspend fun callOpenRouter(
+        apiKeyHeader: String,
+        modelId: String,
+        messages: List<OpenRouterMessage>,
+        temperature: Double,
+        maxTokens: Int,
+        useLowReasoning: Boolean
+    ): OpenRouterCallResult {
+        val reasoning = if (useLowReasoning) OpenRouterReasoning(maxTokens = 256, exclude = true) else null
+        var response = openRouterApi.chatCompletions(
+            authorization = apiKeyHeader,
+            request = OpenRouterChatRequest(
+                model = modelId,
+                messages = messages,
+                temperature = temperature,
+                maxTokens = maxTokens,
+                reasoning = reasoning
+            )
+        )
+        // If a provider rejects the `reasoning` parameter with HTTP 400, retry cleanly without it
+        if (response.code() == 400 && reasoning != null) {
+            response = openRouterApi.chatCompletions(
+                authorization = apiKeyHeader,
+                request = OpenRouterChatRequest(
+                    model = modelId,
+                    messages = messages,
+                    temperature = temperature,
+                    maxTokens = maxTokens,
+                    reasoning = null
+                )
+            )
+        }
+
+        return when {
+            response.code() == 401 || response.code() == 403 -> OpenRouterCallResult.Error(
+                AppError.InvalidApiKey("Неверный OpenRouter API Key или доступ запрещён (HTTP ${response.code()}).")
+            )
+            response.code() == 429 -> OpenRouterCallResult.Error(
+                AppError.RateLimited("Превышен лимит запросов к OpenRouter. Подожди немного и попробуй снова.")
+            )
+            !response.isSuccessful -> {
+                val errText = response.errorBody()?.string().orEmpty().take(200)
+                OpenRouterCallResult.Error(
+                    AppError.Unknown("Ошибка OpenRouter (HTTP ${response.code()}): ${errText.ifBlank { "попробуй другую модель" }}")
+                )
+            }
+            else -> {
+                val body = response.body()
+                if (body?.error != null) {
+                    return OpenRouterCallResult.Error(
+                        AppError.Unknown("OpenRouter: ${body.error.message ?: "неизвестная ошибка"}")
+                    )
+                }
+                val choice = body?.choices?.firstOrNull()
+                val text = choice?.message?.extractText().orEmpty()
+                OpenRouterCallResult.Success(content = text, finishReason = choice?.finishReason)
+            }
+        }
     }
 
     private suspend fun enrichGame(

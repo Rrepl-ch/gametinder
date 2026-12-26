@@ -1,62 +1,95 @@
 package com.gametinder.app.data.remote.openrouter
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 object OpenRouterJsonExtractor {
+    private val THINK_BLOCK_REGEX = Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE)
     private val FENCE_REGEX = Regex("```(?:json)?\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
+    private val TRAILING_COMMA_REGEX = Regex(",\\s*([}\\]])")
+    private val OBJECT_REGEX = Regex("\\{[^{}]*\\}")
 
     fun extractRecommendations(rawContent: String, json: Json): List<AiGameRecommendation> {
+        val cleaned = rawContent
+            .replace(THINK_BLOCK_REGEX, "")
+            .trim()
+        if (cleaned.isEmpty()) return emptyList()
+
         val candidates = buildList {
-            val trimmed = rawContent.trim()
-            add(trimmed)
-            FENCE_REGEX.findAll(trimmed).forEach { match ->
+            add(cleaned)
+            FENCE_REGEX.findAll(cleaned).forEach { match ->
                 add(match.groupValues[1].trim())
             }
-            val firstBracket = trimmed.indexOf('[')
-            val lastBracket = trimmed.lastIndexOf(']')
+            val firstBracket = cleaned.indexOf('[')
+            val lastBracket = cleaned.lastIndexOf(']')
             if (firstBracket != -1 && lastBracket > firstBracket) {
-                add(trimmed.substring(firstBracket, lastBracket + 1))
+                add(cleaned.substring(firstBracket, lastBracket + 1))
             }
-            val firstBrace = trimmed.indexOf('{')
-            val lastBrace = trimmed.lastIndexOf('}')
+            val firstBrace = cleaned.indexOf('{')
+            val lastBrace = cleaned.lastIndexOf('}')
             if (firstBrace != -1 && lastBrace > firstBrace) {
-                add(trimmed.substring(firstBrace, lastBrace + 1))
+                add(cleaned.substring(firstBrace, lastBrace + 1))
             }
-        }.distinct()
+        }.map { it.replace(TRAILING_COMMA_REGEX, "$1").trim() }.distinct()
 
         for (candidate in candidates) {
             runCatching {
                 json.decodeFromString<List<AiGameRecommendation>>(candidate)
-            }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { return it }
+            }.getOrNull()?.filter { it.title.isNotBlank() }?.takeIf { it.isNotEmpty() }?.let { return it }
 
             runCatching {
                 val element = json.parseToJsonElement(candidate)
-                if (element is JsonObject) {
-                    val array = element["games"]?.jsonArray
-                        ?: element["recommendations"]?.jsonArray
-                        ?: element["items"]?.jsonArray
-                    if (array != null) {
-                        array.map { item ->
-                            val obj = item.jsonObject
-                            AiGameRecommendation(
-                                title = obj["title"]?.toString()?.trim('"').orEmpty(),
-                                year = obj["year"]?.toString()?.trim('"')?.toIntOrNull(),
-                                aiReason = obj["ai_reason"]?.toString()?.trim('"')
-                                    ?: obj["reason"]?.toString()?.trim('"').orEmpty()
-                            )
-                        }.filter { it.title.isNotBlank() }
-                    } else {
-                        emptyList()
+                when (element) {
+                    is JsonArray -> element.mapNotNull { parseItem(it as? JsonObject) }
+                    is JsonObject -> {
+                        val array = listOf("games", "recommendations", "items", "results", "data")
+                            .firstNotNullOfOrNull { key -> element[key] as? JsonArray }
+                        if (array != null) {
+                            array.mapNotNull { parseItem(it as? JsonObject) }
+                        } else {
+                            listOfNotNull(parseItem(element))
+                        }
                     }
-                } else {
-                    emptyList()
+                    else -> emptyList()
                 }
             }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { return it }
         }
 
-        return emptyList()
+        // Recover complete objects if the JSON array was truncated before closing ']'
+        val recovered = OBJECT_REGEX.findAll(cleaned).mapNotNull { match ->
+            val objText = match.value.replace(TRAILING_COMMA_REGEX, "$1")
+            runCatching {
+                val obj = json.parseToJsonElement(objText) as? JsonObject
+                parseItem(obj)
+            }.getOrNull()
+        }.toList()
+
+        return recovered.distinctBy { it.title.lowercase().trim() }
+    }
+
+    private fun parseItem(obj: JsonObject?): AiGameRecommendation? {
+        if (obj == null) return null
+        val title = listOf("title", "name", "game", "game_title")
+            .firstNotNullOfOrNull { key -> (obj[key] as? JsonPrimitive)?.contentOrNull?.trim() }
+            ?.takeIf { it.isNotBlank() }
+            ?: return null
+
+        val year = (obj["year"] as? JsonPrimitive)?.contentOrNull
+            ?.trim()
+            ?.take(4)
+            ?.toIntOrNull()
+
+        val reason = listOf("ai_reason", "reason", "why", "description")
+            .firstNotNullOfOrNull { key -> (obj[key] as? JsonPrimitive)?.contentOrNull?.trim() }
+            .orEmpty()
+
+        return AiGameRecommendation(
+            title = title,
+            year = year,
+            aiReason = reason
+        )
     }
 }

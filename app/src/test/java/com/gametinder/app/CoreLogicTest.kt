@@ -68,6 +68,22 @@ class CoreLogicTest {
     }
 
     @Test
+    fun openRouterJsonExtractor_handlesThinkTagsAndTruncatedArray() {
+        val raw = """
+            <think>I should pick great atmospheric PC games.</think>
+            [
+              {"title": "Disco Elysium", "year": "2019", "reason": "Гениальный детективный сюжет."},
+              {"name": "Outer Wilds", "year": 2019, "ai_reason": "Захватывающее исследование космоса."},
+              {"title": "Cut Off Game", "year": 2024, "ai_reason": "Незаконч
+        """.trimIndent()
+        val parsed = OpenRouterJsonExtractor.extractRecommendations(raw, json)
+        assertEquals(2, parsed.size)
+        assertEquals("Disco Elysium", parsed[0].title)
+        assertEquals(2019, parsed[0].year)
+        assertEquals("Outer Wilds", parsed[1].title)
+    }
+
+    @Test
     fun versionComparator_comparesSemverProperly() {
         assertTrue(VersionComparator.isNewer("v1.0.1", "1.0.0"))
         assertTrue(VersionComparator.isNewer("v1.2.0", "1.1.9"))
